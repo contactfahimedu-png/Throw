@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>THROW — Drop. Share. Receive.</title>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600&family=Unbounded:wght@600;800&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<style>
+:root{--bg:#10164a;--panel:#1b2368;--line:#3a45a0;--text:#f0f2ff;--dim:#aab1e6;--flare:#ff6b3d}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--text);font:16px/1.5 Manrope,system-ui,sans-serif;min-height:100vh;padding:24px 20px 48px}
+main{max-width:460px;margin:auto;text-align:center}
+h1{font:800 clamp(44px,14vw,72px)/1.1 Unbounded,sans-serif;letter-spacing:-.03em;margin-top:24px}
+p{color:var(--dim)}
+[hidden]{display:none!important}
+#drop{display:grid;place-content:center;width:min(300px,80vw);aspect-ratio:1;margin:36px auto;border-radius:50%;border:2px dashed var(--line);cursor:pointer;background:radial-gradient(circle,var(--flare) 0 22%,transparent 22.5% 36%,var(--panel) 36.5% 100%);transition:transform .25s,border-color .25s}
+#drop:hover,#drop.over,#drop:focus-visible{border-color:var(--flare);transform:scale(1.05)}
+#drop b{font:600 14px Unbounded,sans-serif;color:var(--bg)}
+ul{list-style:none;padding:0;margin:20px 0;text-align:left}
+li{display:flex;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+small{color:var(--dim)}
+button{font:600 15px Manrope,sans-serif;background:var(--flare);color:var(--bg);border:0;border-radius:99px;padding:12px 22px;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+button.alt{background:var(--panel);color:var(--text)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--text);outline-offset:2px}
+.row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:16px 0}
+input{font:600 16px Unbounded,sans-serif;text-transform:uppercase;text-align:center;width:210px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:99px;padding:12px}
+progress{width:100%;height:8px;accent-color:var(--flare);margin:12px 0}
+#qr{background:#fff;padding:14px;border-radius:16px;width:max-content;margin:24px auto;animation:land .5s ease-out}
+#code{font:800 30px Unbounded,sans-serif;letter-spacing:.08em}
+#msg{color:var(--flare);min-height:24px;margin-top:12px}
+@keyframes land{from{transform:translateY(-40px) rotate(-12deg);opacity:0}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>THROW</h1>
+<p>Drop. Share. Receive.</p>
+
+<section id="send">
+  <div id="drop" tabindex="0" role="button" aria-label="Choose files or drop them here"><b>DROP</b></div>
+  <input id="pick" type="file" multiple hidden>
+  <ul id="list"></ul>
+  <progress id="bar" max="1" value="0" hidden></progress>
+  <button id="go" hidden>Throw files</button>
+  <form id="get" class="row">
+    <input id="in" maxlength="8" placeholder="CODE" aria-label="Access code" autocomplete="off">
+    <button class="alt">Receive</button>
+  </form>
+</section>
+
+<section id="result" hidden>
+  <div id="qr"></div>
+  <div id="code"></div>
+  <p>Expires in 24 hours</p>
+  <div class="row"><button id="copy">Copy link</button><button class="alt" data-home>Send more</button></div>
+</section>
+
+<section id="receive" hidden>
+  <ul id="files"></ul>
+  <div class="row"><button id="all">Download all</button><button class="alt" data-home>Send files</button></div>
+</section>
+<div id="msg" role="status"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let picked = [], share, busy = false;
+const size = n => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
+const say = t => $("msg").textContent = t;
+const show = id => ["send", "result", "receive"].forEach(s => $(s).hidden = s !== id);
+
+async function api(path, opts) {
+  const r = await fetch("/api/" + path, opts).catch(() => { throw Error("Network error. Check your connection."); });
+  if (!r.ok) throw Error((await r.json().catch(() => ({}))).error || "Something went wrong. Try again.");
+  return r;
+}
+
+function row(file, extra) {
+  const li = document.createElement("li"), n = document.createElement("span"), s = document.createElement("small");
+  n.textContent = file.name; s.textContent = size(file.size);
+  li.append(n, s); if (extra) li.append(extra);
+  return li;
+}
+
+function add(files) {
+  if (busy) return;
+  picked.push(...files);
+  $("list").replaceChildren(...picked.map((f, i) => {
+    const x = document.createElement("button");
+    x.className = "alt"; x.textContent = "Remove";
+    x.onclick = () => { if (!busy) { picked.splice(i, 1); add([]); } };
+    return row(f, x);
+  }));
+  $("go").hidden = !picked.length;
+  say("");
+}
+
+$("drop").onclick = () => $("pick").click();
+$("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("pick").click(); } };
+$("pick").onchange = e => { add(e.target.files); e.target.value = ""; };
+["dragover", "drop"].forEach(t => addEventListener(t, e => {
+  e.preventDefault();
+  if (t === "drop" && !$("send").hidden) add(e.dataTransfer.files);
+  $("drop").classList.toggle("over", t === "dragover");
+}));
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+
+$("go").onclick = async () => {
+  busy = $("go").disabled = true; $("bar").hidden = false; $("bar").value = 0; say("Uploading…");
+  try {
+    const { code, token, chunk } = await (await api("new", { method: "POST", body: JSON.stringify({ files: picked.map(f => ({ name: f.name, size: f.size })) }) })).json();
+    const headers = { "x-token": token };
+    const total = picked.reduce((n, f) => n + Math.max(1, Math.ceil(f.size / chunk)), 0);
+    let done = 0;
+    for (const [f, file] of picked.entries())
+      for (let i = 0; i < Math.max(1, Math.ceil(file.size / chunk)); i++) {
+        await api(`chunk?code=${code}&f=${f}&i=${i}`, { method: "PUT", headers, body: file.slice(i * chunk, (i + 1) * chunk) });
+        $("bar").value = ++done / total;
+      }
+    await api("done?code=" + code, { method: "POST", headers });
+    const link = `${location.origin}/#${code}`;
+    $("qr").replaceChildren();
+    new QRCode($("qr"), { text: link, width: 200, height: 200 });
+    $("code").textContent = code;
+    $("copy").onclick = () => navigator.clipboard.writeText(link).then(() => say("Link copied."), () => say(link));
+    picked = []; busy = false; add([]); show("result");
+  } catch (e) { say(e.message); }
+  busy = $("go").disabled = false; $("bar").hidden = true;
+};
+
+async function download(f, btn) {
+  const file = share.files[f], data = [];
+  btn.disabled = true;
+  try {
+    for (let i = 0; i < Math.max(1, Math.ceil(file.size / share.chunk)); i++) {
+      data.push(await (await api(`chunk?code=${share.code}&f=${f}&i=${i}`)).blob());
+      say(`Downloading ${file.name}: ${Math.min(100, Math.round((i + 1) * share.chunk / (file.size || 1) * 100))}%`);
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(data)); a.download = file.name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    say("Downloaded.");
+  } catch (e) { say(e.message); }
+  btn.disabled = false;
+}
+
+async function route() {
+  const code = location.hash.slice(1).toUpperCase();
+  say("");
+  if (!code) return show("send");
+  try {
+    share = { code, ...await (await api("share?code=" + encodeURIComponent(code))).json() };
+    $("files").replaceChildren(...share.files.map((file, f) => {
+      const b = document.createElement("button");
+      b.textContent = "Download"; b.onclick = () => download(f, b);
+      return row(file, b);
+    }));
+    show("receive");
+  } catch (e) { show("send"); say(e.message); }
+}
+
+$("get").onsubmit = e => {
+  e.preventDefault();
+  const h = "#" + $("in").value.trim().toUpperCase();
+  location.hash === h ? route() : location.hash = h;
+};
+$("all").onclick = async () => { for (const [f, b] of [...$("files").querySelectorAll("button")].entries()) await download(f, b); };
+document.querySelectorAll("[data-home]").forEach(b => b.onclick = () => { history.pushState("", "", "/"); route(); });
+addEventListener("hashchange", route);
+route();
+</script>
+</body>
+</html>
