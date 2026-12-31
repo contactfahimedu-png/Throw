@@ -102,33 +102,69 @@ $("near").onclick = () => {
   }));
 };
 
+let tmp;
+if (!location.hash.startsWith("#P-"))
+  navigator.storage?.getDirectory?.().then(r => r.removeEntry("nearby", { recursive: true })).catch(() => {});
+async function tempDir() {
+  tmp ??= (async () => {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry("nearby", { recursive: true }).catch(() => {});
+    return root.getDirectoryHandle("nearby", { create: true });
+  })();
+  return tmp;
+}
+
 function nearby(code) {
   if (!window.Peer) { show("send"); return say("Nearby mode could not load. Check your connection."); }
   $("files").replaceChildren(); $("all").hidden = true; show("receive"); say("Connecting…");
-  let file, data = [], got = 0, ended = false;
-  const save = () => {
-    const done = file, a = document.createElement("a"), b = document.createElement("button");
-    a.href = URL.createObjectURL(new Blob(data)); a.download = done.name; a.click();
+  let file, handle, writer, parts = [], got = 0, held = 0, ended = false, failed = false, queue = Promise.resolve();
+
+  async function flush() {
+    if (!writer || !parts.length) return;
+    await writer.write(new Blob(parts));
+    parts = []; held = 0;
+  }
+
+  async function receive(msg) {
+    if (typeof msg === "string") {
+      const info = JSON.parse(msg);
+      if (info.end) return say("All files received.");
+      file = info; got = held = 0; parts = []; writer = null;
+      try {
+        handle = await (await tempDir()).getFileHandle(crypto.getRandomValues(new Uint32Array(1))[0].toString(36), { create: true });
+        writer = await handle.createWritable();
+      } catch {
+        if (file.size > 300 * 1048576) throw Error("This browser cannot receive files this large. Use Chrome.");
+      }
+    } else {
+      parts.push(msg); got += msg.byteLength; held += msg.byteLength;
+      if (held >= 4194304) await flush();
+      say(`Receiving ${file.name}: ${Math.round(got / file.size * 100)}%`);
+    }
+    if (!file || got < file.size) return;
+    say(`Saving ${file.name}…`);
+    let out;
+    if (writer) { await flush(); await writer.close(); out = await handle.getFile(); }
+    else out = new Blob(parts);
+    const a = document.createElement("a"), b = document.createElement("button");
+    a.href = URL.createObjectURL(out); a.download = file.name; a.click();
     b.textContent = "Save again"; b.onclick = () => a.click();
-    $("files").append(row(done, b));
-    file = null; data = [];
-  };
+    $("files").append(row(file, b));
+    file = null; parts = [];
+  }
+
   peer = new Peer();
   peer.on("error", () => say("Sender not found. Ask them to keep THROW open."));
   peer.on("open", () => {
     const conn = peer.connect("throw-" + code, { reliable: true, serialization: "raw" });
     conn.on("open", () => { conn.dataChannel.binaryType = "arraybuffer"; });
-    conn.on("close", () => { if (!ended) say("Connection lost. Scan again."); });
+    conn.on("close", () => { if (!ended && !failed) say("Connection lost. Scan again."); });
     conn.on("data", msg => {
-      if (typeof msg === "string") {
-        const info = JSON.parse(msg);
-        if (info.end) { ended = true; return say("All files received."); }
-        file = info; got = 0;
-      } else {
-        data.push(msg); got += msg.byteLength;
-        say(`Receiving ${file.name}: ${Math.round(got / file.size * 100)}%`);
-      }
-      if (file && got >= file.size) save();
+      if (msg === '{"end":true}') ended = true;
+      queue = queue.then(() => failed || receive(msg)).catch(e => {
+        failed = true; conn.close();
+        say(e.name === "QuotaExceededError" ? "Not enough free space on this device." : e.message);
+      });
     });
   });
 }
