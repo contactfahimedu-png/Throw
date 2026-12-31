@@ -9,6 +9,7 @@
 <link rel="icon" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/icon-180.png">
 <link href="https://fonts.googleapis.com/css2?family=Exo+2:ital,wght@0,400;0,600;1,800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
@@ -51,13 +52,13 @@ video{width:100%;aspect-ratio:1;object-fit:cover;border:2px solid var(--cyan);bo
   <input id="pick" type="file" multiple hidden>
   <ul id="list"></ul>
   <progress id="bar" max="1" value="0" hidden></progress>
-  <button id="go" hidden>Throw files</button>
-  <form id="get" class="row"><input id="in" maxlength="8" placeholder="Enter code" aria-label="Access code" autocomplete="off"><button>Receive</button></form>
+  <div class="row"><button id="go" hidden>Throw files</button><button id="near" class="alt" hidden>Nearby send (direct)</button></div>
+  <form id="get" class="row"><input id="in" maxlength="10" placeholder="Enter code" aria-label="Access code" autocomplete="off"><button>Receive</button></form>
   <div class="row"><button id="scan" class="alt">Scan QR code</button><button id="install" class="alt">Install app</button></div>
 </section>
 <section id="camera" hidden><video id="video" playsinline muted></video><div class="row"><button id="stop" class="alt">Close camera</button></div></section>
 <section id="result" hidden>
-  <div id="qr"></div><div id="code" title="Tap to copy"></div><p>Expires in 24 hours</p>
+  <div id="qr"></div><div id="code" title="Tap to copy"></div><p id="note"></p>
   <div class="row"><button id="share">Share</button><button id="copy">Copy link</button><button class="alt" data-home>Send more</button></div>
 </section>
 <section id="receive" hidden><ul id="files"></ul><p id="expiry"></p><div class="row"><button id="all">Download all</button><button class="alt" data-home>Send files</button></div></section>
@@ -65,10 +66,86 @@ video{width:100%;aspect-ratio:1;object-fit:cover;border:2px solid var(--cyan);bo
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let picked = [], share, busy = false;
+let picked = [], share, busy = false, peer;
+
+$("near").onclick = () => {
+  if (busy) return;
+  if (!window.Peer) return say("Nearby mode could not load. Check your connection.");
+  const files = [...picked], abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const code = "P-" + [...crypto.getRandomValues(new Uint8Array(8))].map(b => abc[b % 32]).join("");
+  peer?.destroy(); peer = new Peer("throw-" + code);
+  say("Connecting…");
+  peer.on("error", () => say("Connection failed. Try again."));
+  peer.on("open", () => {
+    $("qr").replaceChildren();
+    new QRCode($("qr"), { text: `${location.origin}/#${code}`, width: 200, height: 200 });
+    $("code").textContent = code;
+    $("note").textContent = "Keep this screen open until the transfer finishes.";
+    $("copy").onclick = () => navigator.clipboard.writeText(`${location.origin}/#${code}`).then(() => say("Link copied."));
+    show("result"); say("Waiting for the receiver…");
+  });
+  peer.on("connection", conn => conn.on("open", async () => {
+    const dc = conn.dataChannel, step = 65536;
+    dc.bufferedAmountLowThreshold = 1048576;
+    try {
+      for (const [n, file] of files.entries()) {
+        dc.send(JSON.stringify({ name: file.name, size: file.size }));
+        for (let at = 0; at < file.size; at += step) {
+          const part = await file.slice(at, at + step).arrayBuffer();
+          while (dc.readyState === "open" && dc.bufferedAmount > 4194304) await new Promise(r => { dc.onbufferedamountlow = dc.onclose = r; });
+          dc.send(part);
+          say(`Sending file ${n + 1} of ${files.length}: ${Math.round(Math.min(at + step, file.size) / file.size * 100)}%`);
+        }
+      }
+      dc.send(JSON.stringify({ end: true }));
+    } catch { say("Transfer stopped. Ask the receiver to scan again."); }
+  }));
+};
+
+function nearby(code) {
+  if (!window.Peer) { show("send"); return say("Nearby mode could not load. Check your connection."); }
+  $("files").replaceChildren(); $("all").hidden = true; show("receive"); say("Connecting…");
+  let file, data = [], got = 0, ended = false;
+  const save = () => {
+    const done = file, a = document.createElement("a"), b = document.createElement("button");
+    a.href = URL.createObjectURL(new Blob(data)); a.download = done.name; a.click();
+    b.textContent = "Save again"; b.onclick = () => a.click();
+    $("files").append(row(done, b));
+    file = null; data = [];
+  };
+  peer = new Peer();
+  peer.on("error", () => say("Sender not found. Ask them to keep THROW open."));
+  peer.on("open", () => {
+    const conn = peer.connect("throw-" + code, { reliable: true, serialization: "raw" });
+    conn.on("open", () => { conn.dataChannel.binaryType = "arraybuffer"; });
+    conn.on("close", () => { if (!ended) say("Connection lost. Scan again."); });
+    conn.on("data", msg => {
+      if (typeof msg === "string") {
+        const info = JSON.parse(msg);
+        if (info.end) { ended = true; return say("All files received."); }
+        file = info; got = 0;
+      } else {
+        data.push(msg); got += msg.byteLength;
+        say(`Receiving ${file.name}: ${Math.round(got / file.size * 100)}%`);
+      }
+      if (file && got >= file.size) save();
+    });
+  });
+}
 const size = n => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB";
 const say = t => $("msg").textContent = t;
 const show = id => ["send", "result", "receive"].forEach(s => $(s).hidden = s !== id);
+
+async function pool(count, task) {
+  let next = 0, failed = false;
+  await Promise.all(Array.from({ length: Math.min(4, count) }, async () => {
+    while (next < count && !failed) {
+      const n = next++;
+      try { await task(n).catch(() => task(n)); }
+      catch (e) { failed = true; throw e; }
+    }
+  }));
+}
 
 async function api(path, opts) {
   const r = await fetch("/api/" + path, opts).catch(() => { throw Error("Network error. Check your connection."); });
@@ -92,7 +169,7 @@ function add(files) {
     x.onclick = () => { if (!busy) { picked.splice(i, 1); add([]); } };
     return row(f, x);
   }));
-  $("go").hidden = !picked.length;
+  $("go").hidden = $("near").hidden = !picked.length;
   say("");
 }
 
@@ -111,17 +188,19 @@ $("go").onclick = async () => {
   try {
     const { code, token, chunk } = await (await api("new", { method: "POST", body: JSON.stringify({ files: picked.map(f => ({ name: f.name, size: f.size })) }) })).json();
     const headers = { "x-token": token };
-    const total = picked.reduce((n, f) => n + Math.max(1, Math.ceil(f.size / chunk)), 0);
+    const jobs = picked.flatMap((file, f) => Array.from({ length: Math.max(1, Math.ceil(file.size / chunk)) }, (_, i) => ({ file, f, i })));
     let done = 0;
-    for (const [f, file] of picked.entries())
-      for (let i = 0; i < Math.max(1, Math.ceil(file.size / chunk)); i++) {
-        await api(`chunk?code=${code}&f=${f}&i=${i}`, { method: "PUT", headers, body: file.slice(i * chunk, (i + 1) * chunk) });
-        $("bar").value = ++done / total; say(`Uploading ${Math.round(done / total * 100)}%`);
-      }
+    await pool(jobs.length, async n => {
+      const { file, f, i } = jobs[n];
+      await api(`chunk?code=${code}&f=${f}&i=${i}`, { method: "PUT", headers, body: file.slice(i * chunk, (i + 1) * chunk) });
+      $("bar").value = ++done / jobs.length;
+      say(`Uploading ${Math.round(done / jobs.length * 100)}%`);
+    });
     await api("done?code=" + code, { method: "POST", headers });
     const link = `${location.origin}/#${code}`;
     $("qr").replaceChildren();
     new QRCode($("qr"), { text: link, width: 200, height: 200 });
+    $("note").textContent = "Expires in 24 hours";
     $("code").textContent = code;
     $("copy").onclick = () => navigator.clipboard.writeText(link).then(() => say("Link copied."), () => say(link));
     picked = []; busy = false; add([]); show("result");
@@ -133,10 +212,12 @@ async function download(f, btn) {
   const file = share.files[f], data = [];
   btn.disabled = true;
   try {
-    for (let i = 0; i < Math.max(1, Math.ceil(file.size / share.chunk)); i++) {
-      data.push(await (await api(`chunk?code=${share.code}&f=${f}&i=${i}`)).blob());
-      say(`Downloading ${file.name}: ${Math.min(100, Math.round((i + 1) * share.chunk / (file.size || 1) * 100))}%`);
-    }
+    const total = Math.max(1, Math.ceil(file.size / share.chunk));
+    let done = 0;
+    await pool(total, async i => {
+      data[i] = await (await api(`chunk?code=${share.code}&f=${f}&i=${i}`)).blob();
+      say(`Downloading ${file.name}: ${Math.round(++done / total * 100)}%`);
+    });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob(data)); a.download = file.name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
@@ -148,7 +229,9 @@ async function download(f, btn) {
 async function route() {
   const code = location.hash.slice(1).toUpperCase();
   say("");
+  peer?.destroy(); peer = null; $("all").hidden = false; $("expiry").textContent = "";
   if (!code) return show("send");
+  if (code.startsWith("P-")) return nearby(code);
   try {
     share = { code, ...await (await api("share?code=" + encodeURIComponent(code))).json() };
     $("files").replaceChildren(...share.files.map((file, f) => {
@@ -190,7 +273,7 @@ $("scan").onclick = async () => {
       if (hit) {
         let url; try { url = new URL(hit.data); } catch {}
         const code = url?.hash.slice(1);
-        if (url && url.origin === location.origin && /^[A-Z2-9]{8}$/.test(code)) {
+        if (url && url.origin === location.origin && /^(P-)?[A-Z2-9]{8}$/.test(code)) {
           stopScan(); navigator.vibrate?.(80);
           return location.hash === "#" + code ? route() : location.hash = code;
         }
